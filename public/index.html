@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="ckb" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>کۆنکان 3D</title>
+<style>
+body{margin:0;background:#0f3a30;color:#fff;font:15px Tahoma,sans-serif;overflow:hidden}
+#ui{position:fixed;top:0;left:0;right:0;padding:8px;text-align:center;background:#0008}
+button,input{font:inherit;padding:7px 10px;margin:2px;border-radius:7px;border:0}
+button{background:#f2c14e}
+canvas{display:block;touch-action:manipulation}
+</style>
+</head>
+<body>
+<div id="ui">
+  <div id="lobby"><input id="room" placeholder="ناوی ژوور"><button id="join">چوونەژوور</button></div>
+  <button id="meld">دابەزاندن</button><button id="drop">فڕێدان</button>
+  <div id="msg">ناوی ژوورێک بنووسە</div>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/three@0.149.0/build/three.min.js"></script>
+<script src="/socket.io/socket.io.js"></script>
+<script>
+const socket = io();
+const $ = id => document.getElementById(id);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(60, 1, 0.1, 100);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(devicePixelRatio);
+document.body.appendChild(renderer.domElement);
+camera.position.set(0, 13, 9);
+camera.lookAt(0, 0, 0.5);
+
+const felt = new THREE.Mesh(new THREE.PlaneGeometry(40, 40), new THREE.MeshBasicMaterial({ color: 0x1f6b57 }));
+felt.rotation.x = -Math.PI / 2;
+felt.position.y = -0.1;
+scene.add(felt);
+
+const cache = {};
+function texture(c) {
+  const key = c ? c.r + '-' + c.s : 'back';
+  if (cache[key]) return cache[key];
+  const v = document.createElement('canvas');
+  v.width = 128; v.height = 180;
+  const x = v.getContext('2d');
+  x.fillStyle = c ? '#fffdf7' : '#8c2f39';
+  x.fillRect(0, 0, 128, 180);
+  x.strokeStyle = '#222'; x.lineWidth = 6;
+  x.strokeRect(0, 0, 128, 180);
+  if (c) {
+    x.fillStyle = c.s % 2 ? '#c22b2b' : '#111';
+    x.textAlign = 'center';
+    x.font = 'bold 62px serif';
+    x.fillText(c.r ? (['A',2,3,4,5,6,7,8,9,10,'J','Q','K'][c.r - 1]) : '★', 64, 72);
+    if (c.r) x.fillText('♠♥♣♦'[c.s], 64, 145);
+  }
+  return cache[key] = new THREE.CanvasTexture(v);
+}
+
+let cards = [], state = null, selected = new Set();
+const geo = new THREE.BoxGeometry(1.1, 0.06, 1.55);
+const side = new THREE.MeshBasicMaterial({ color: 0xdddddd });
+
+function card(c, x, y, z, data, scale = 1) {
+  const face = new THREE.MeshBasicMaterial({ map: texture(c) });
+  const m = new THREE.Mesh(geo, [side, side, face, side, side, side]);
+  m.position.set(x, y, z);
+  m.scale.setScalar(scale);
+  m.userData = data;
+  scene.add(m);
+  cards.push(m);
+}
+
+function draw() {
+  cards.forEach(m => { scene.remove(m); m.material[2].dispose(); });
+  cards = [];
+  if (!state) return;
+  for (let i = 0; i < Math.min(state.other, 14); i++) card(null, -3.3 + i * 0.5, i * 0.01, -6.5, {}, 0.7);
+  let x = -4.5, z = -4.5;
+  state.table.forEach((m, i) => {
+    const w = m.length * 0.45 + 0.6;
+    if (x + w > 5) { x = -4.5; z += 1.2; }
+    m.forEach((c, k) => card(c, x + k * 0.45, k * 0.02, z, { type: 'add', index: i }, 0.65));
+    x += w;
+  });
+  card(null, -1, 0.1, 2, { type: 'deck' });
+  if (state.top) card(state.top, 1, 0, 2, { type: 'pile' });
+  state.hand.forEach((c, i) => {
+    const up = selected.has(c.id);
+    card(c, -3.6 + (i % 7) * 1.2, up ? 0.6 : 0, 4.3 + Math.floor(i / 7) * 1.7 - (up ? 0.3 : 0), { type: 'hand', id: c.id });
+  });
+}
+
+const ray = new THREE.Raycaster();
+renderer.domElement.addEventListener('pointerdown', e => {
+  ray.setFromCamera({ x: e.clientX / innerWidth * 2 - 1, y: -(e.clientY / innerHeight) * 2 + 1 }, camera);
+  const hit = ray.intersectObjects(cards)[0];
+  if (!hit) return;
+  const d = hit.object.userData;
+  if (d.type == 'hand') {
+    selected.has(d.id) ? selected.delete(d.id) : selected.add(d.id);
+    draw();
+  } else if (d.type) send(d.type, d.index);
+});
+
+function send(type, index) {
+  socket.emit('action', { type, index, ids: [...selected] });
+}
+$('meld').onclick = () => send('meld');
+$('drop').onclick = () => send('discard');
+$('join').onclick = () => {
+  const room = $('room').value.trim();
+  if (!room) return;
+  socket.emit('join', room);
+  $('lobby').style.display = 'none';
+};
+
+socket.on('state', s => {
+  state = s;
+  selected = new Set([...selected].filter(id => s.hand.some(c => c.id == id)));
+  $('msg').textContent = s.msg;
+  draw();
+});
+socket.on('note', t => $('msg').textContent = t);
+
+function resize() {
+  renderer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth / innerHeight;
+  camera.fov = Math.max(52, 2 * Math.atan(5.2 / camera.aspect / 15.5) * 180 / Math.PI);
+  camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize);
+resize();
+(function loop() {
+  requestAnimationFrame(loop);
+  renderer.render(scene, camera);
+})();
+</script>
+</body>
+</html>
